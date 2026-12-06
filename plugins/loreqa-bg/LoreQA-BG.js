@@ -1,11 +1,11 @@
 //@name LoreQA-BG-Experimental
-//@display-name 캐논 가이드 v0.3.2
-//@version 0.3.2
+//@display-name 캐논 가이드 v0.3.3
+//@version 0.3.3
 //@api 3.0
 //@update-url https://raw.githubusercontent.com/Nujabes-arch/risu-plugin-releases/main/plugins/loreqa-bg/LoreQA-BG.js
 
 // 설치된 버전 확인용 (콘솔 · 설정창). 맨 위 //@version 과 항상 같게 올린다
-const LOREQA_VER = '0.3.2';
+const LOREQA_VER = '0.3.3';
 
 if (typeof risuai === "undefined") {
     throw new Error("[LoreQA] RisuAI Plugin API 3.0 required");
@@ -1420,6 +1420,8 @@ let loreqa_iframeInterval = null;
 let loreqa_dragCleanup = null;     // 설정창 드래그용 document 리스너 해제 함수 (누수 방지)
 let loreqa_hotkeyRootCleanup = null; // rootDoc body 핫키 리스너 해제 함수 (언로드 시 호출)
 let loreqa_lastIframeRect = '';    // iframe 위치 폴링 시 마지막 rect 캐시 (불필요한 스타일 쓰기 스킵)
+const LOREQA_TOUCH_LAYOUT = '(any-pointer: coarse)';
+const loreqa_touchLayout = () => window.matchMedia?.(LOREQA_TOUCH_LAYOUT)?.matches === true;
 
 function loreqa_injectStyles() {
     if (document.getElementById('loreqa-styles')) return;
@@ -1771,7 +1773,7 @@ function loreqa_injectStyles() {
         #canon-scout-ledger-ui pre { font-size: 11px; color: #bac2de; }
 
         /* ── 모바일 반응형 ── */
-        @media (max-width: 800px) {
+        @media (max-width: 800px), ${LOREQA_TOUCH_LAYOUT} {
             #canon-scout-panel {
                 top: 0 !important; right: 0 !important; left: 0 !important; bottom: 0 !important;
                 width: 100vw !important; max-height: 100vh !important;
@@ -1781,9 +1783,10 @@ function loreqa_injectStyles() {
             #${LOREQA_CONTAINER_ID} .loreqa-resize-grip { display: none; }
             #${LOREQA_CONTAINER_ID} {
                 top: 0 !important; right: 0 !important; left: 0 !important; bottom: 0 !important;
-                width: 100vw !important; height: 100vh !important; max-height: 100vh !important;
+                width: 100% !important; height: 100% !important; max-height: 100% !important;
                 border-radius: 0; border: none;
             }
+            #${LOREQA_CONTAINER_ID} #loreqa-close-btn { flex: 0 0 44px; min-height: 44px; }
             #loreqa-body {
                 flex-direction: column !important;
             }
@@ -1881,7 +1884,8 @@ async function loreqa_openSettingsWindow() {
     title.textContent = '캐논 가이드 설정';
     const closeBtn = document.createElement('button');
     closeBtn.id = 'loreqa-close-btn';
-    closeBtn.innerHTML = '&times;';
+    closeBtn.textContent = '×';
+    closeBtn.setAttribute('aria-label', '캐논 가이드 닫기');
     closeBtn.addEventListener('click', () => loreqa_setWindowVisible(false));
     header.appendChild(title);
     const headMeta = document.createElement('div'); headMeta.className = 'loreqa-head-meta';
@@ -1898,6 +1902,7 @@ async function loreqa_openSettingsWindow() {
     if (loreqa_dragCleanup) loreqa_dragCleanup();
     let isDragging = false, dragX = 0, dragY = 0;
     header.addEventListener('mousedown', (e) => {
+        if (loreqa_touchLayout() || e.target === closeBtn) return;
         isDragging = true;
         dragX = e.clientX - container.offsetLeft;
         dragY = e.clientY - container.offsetTop;
@@ -4257,6 +4262,8 @@ function loreqa_updateIframeToMatchContainer() {
 }
 
 function loreqa_enablePassthrough() {
+    // Touch browsers use the host's fullscreen frame. Resizing it also resizes the CSS viewport.
+    if (loreqa_touchLayout()) return;
     loreqa_pluginIframe = loreqa_findPluginIframe();
     if (!loreqa_pluginIframe) return;
     loreqa_lastIframeRect = '';
@@ -4290,6 +4297,7 @@ function loreqa_disablePassthrough() {
 //   iframe 의 style 좌표를 저장한다. 다시 열 때 iframe 이 전체화면으로 돌아온 상태에서
 //   컨테이너를 그 좌표에 놓으면 passthrough 동기화가 iframe 을 같은 자리로 옮긴다.
 function loreqa_captureWindowPos(id) {
+    if (id === LOREQA_CONTAINER_ID && loreqa_touchLayout()) return;
     // 닫혀 있는(숨겨진) 창은 크기가 0으로 읽혀 좌표가 0,0 으로 덮어써지므로 저장하지 않는다
     const shown = id === LOREQA_CONTAINER_ID ? loreqa_windowVisible : scoutWindowVisible;
     if (!shown) return;
@@ -4312,6 +4320,7 @@ function loreqa_captureWindowPos(id) {
     console.log(`[LoreQA] 창 위치 저장 (${id}): ${Math.round(left)}, ${Math.round(top)}`);
 }
 function loreqa_applyWindowPos(container, id) {
+    if (id === LOREQA_CONTAINER_ID && loreqa_touchLayout()) return;
     const p = loreqa_cfg.windowPos?.[id];
     if (!p || !Number.isFinite(p.left) || !Number.isFinite(p.top)) return;
     let left = Math.max(0, p.left), top = Math.max(0, p.top);
