@@ -16,3 +16,9 @@
 새로운 명시적 고지나 허락이 확인되면 실제 근거를 기록합니다. LICENSE 부재에 원저작자의 의도를 덧붙이지 않습니다.
 
 새 플러그인을 등록할 때도 해당 원본·권리 주체·라이선스·고지 요구사항을 이 문서에 추가합니다.
+
+## Risu Aside
+
+- 기반 코드의 출처는 개발 저장소에 보존된 `risu-btw-plugin` 스냅샷입니다. 보존된 스냅샷에서 원본 라이선스 파일을 찾지 못했고, 원저작자의 별도 재배포 허락은 확인되지 않았습니다. 카탈로그의 `thirdPartyRightsConfirmed`는 `false`입니다.
+- 공개 파일은 `plugins/risu-aside/Risu-Aside.js`입니다. 현재 버전과 채널은 [카탈로그](plugins/catalog.json)에 기록합니다. 공개 게시 요청은 사용자에게 확인했습니다.
+- React, React DOM, Scheduler, Lucide React, Marked의 고지는 [번들 의존성 고지](plugins/risu-aside/DEPENDENCY_LICENSES.md)에 있습니다.

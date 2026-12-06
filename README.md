@@ -5,9 +5,13 @@ RisuAI/PocketRisu 플러그인의 공개 배포 파일을 보관합니다. 개�
 | 플러그인 | 버전 | 채널 | 다운로드 |
 | --- | --- | --- | --- |
 | 캐논 가이드 (`LoreQA-BG-Experimental`) | 0.3.2 | 개발판 (preview) | [LoreQA-BG.js](https://raw.githubusercontent.com/Nujabes-arch/risu-plugin-releases/main/plugins/loreqa-bg/LoreQA-BG.js) |
+| Risu Aside (`risu_aside`) | 1.1.10 | 개발판 (preview) | [Risu-Aside.js](https://raw.githubusercontent.com/Nujabes-arch/risu-plugin-releases/main/plugins/risu-aside/Risu-Aside.js) |
 
 캐논 가이드는 원작 설정 참고와 답변 뒤 BG 분석을 제공하는 플러그인입니다.
 설치·모델·검색 설정은 [플러그인 안내](plugins/loreqa-bg/README.md), 변경점은 [변경 기록](plugins/loreqa-bg/CHANGELOG.md)을 참고하세요.
+
+Risu Aside는 메인 채팅과 별도로 질문과 워크플로 후보를 다루는 도구입니다.
+[설치 안내](plugins/risu-aside/README.md)와 [변경 기록](plugins/risu-aside/CHANGELOG.md)을 참고하세요.
 
 ## 설치와 업데이트
 
