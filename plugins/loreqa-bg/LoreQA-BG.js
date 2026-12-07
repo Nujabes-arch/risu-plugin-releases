@@ -1,11 +1,11 @@
 //@name LoreQA-BG-Experimental
-//@display-name 캐논 가이드 v0.3.6
-//@version 0.3.6
+//@display-name 캐논 가이드 v0.3.7
+//@version 0.3.7
 //@api 3.0
 //@update-url https://raw.githubusercontent.com/Nujabes-arch/risu-plugin-releases/main/plugins/loreqa-bg/LoreQA-BG.js
 
 // 설치된 버전 확인용 (콘솔 · 설정창). 맨 위 //@version 과 항상 같게 올린다
-const LOREQA_VER = '0.3.6';
+const LOREQA_VER = '0.3.7';
 
 if (typeof risuai === "undefined") {
     throw new Error("[LoreQA] RisuAI Plugin API 3.0 required");
@@ -387,8 +387,12 @@ function loreqa_buildBgLibraryManager(left, right) {
         catch (e) { status.textContent = '실패: ' + String(e?.message || e).slice(0, 240); }
     };
     scopeSec.append(loreqa_btn('이 채팅 설정 저장', () => run(async () => {
-        if (!scope) throw new Error('현재 채팅 ID가 없어 저장할 수 없습니다.');
-        await loreqa_bgChatScopeSave(scope, { enabled: enabled.value, source: chatSource.value, group: chatGroup.value });
+        const target = scope;
+        const patch = { enabled: enabled.value, source: chatSource.value, group: chatGroup.value };
+        if (!target) throw new Error('현재 채팅 설정을 다시 불러온 뒤 저장하세요.');
+        const current = loreqa_bgScopeOf(await risuai.getCharacter());
+        if (scope !== target || current !== target) throw new Error('채팅이 바뀌었습니다. 설정창을 다시 열어 주세요.');
+        await loreqa_bgChatScopeSave(target, patch);
         loreqa_syncPower?.();
         loreqa_fastCache = null; loreqa_modeCaches = {};
         await refresh();
@@ -548,6 +552,11 @@ function loreqa_buildBgLibraryManager(left, right) {
             await render(); return;
         }
         const entry = await loreqa_bgChatScopeLoad(scope);
+        if (entry.unavailable) {
+            scope = '';
+            notice.textContent = '채팅별 설정을 읽지 못했습니다. 저장소 상태를 확인한 뒤 설정창을 다시 열어 주세요.';
+            await render(); return;
+        }
         notice.textContent = '현재 채팅: ' + scope + (ch?.chats?.[ch?.chatPage ?? 0]?.id ? '' : ' (채팅 인덱스 fallback)');
         enabled.value = entry.enabled; chatSource.value = entry.source; chatGroup.value = entry.group;
         await render();
@@ -5982,7 +5991,7 @@ const LOREQA_REASON_LABEL = { minimal: '최소', low: 'low', medium: 'medium', h
 const loreqa_debugCalls = [];
 const LOREQA_DEBUG_LIMIT = 60;
 const LOREQA_BG_DEBUG_MESSAGES = {
-    stale: '채팅·작품·그룹·응답이 변경되어 남은 작업을 취소했습니다.',
+    stale: '활성화 조건 또는 채팅·작품·그룹·응답이 변경되어 남은 작업을 취소했습니다.',
     store: 'BG 결과를 플러그인 저장소에 쓰지 못했습니다.',
     resaved: 'BG 결과를 저장했습니다. 모델·검색은 추가로 호출하지 않았습니다.',
 };
@@ -6087,9 +6096,10 @@ async function loreqa_manualRetry(kind, expected) {
     if (loreqa_manualBusy) throw new Error('재시도가 이미 진행 중입니다.');
     loreqa_manualBusy = true;
     try {
-        return await loreqa_bgQueue(async () => {
+        const retry = async () => {
             const fresh = await scoutSnapshot();
             if (!loreqa_debugScopeMatches(expected, fresh)) throw new Error('대기 중 채팅 내용이 바뀌어 재시도를 취소했습니다.');
+            if (!(await loreqa_isActiveNow(undefined, fresh))) throw new Error('대기 중 현재 채팅의 플러그인이 꺼졌습니다.');
             if (kind === 'bg') return loreqa_bgAnalyzeAfter(fresh, true);
             if (kind === 'position') return loreqa_posModelFallback(fresh, true);
             if (kind === 'ledger') return loreqa_ledgerCatchupRun();
@@ -6103,7 +6113,9 @@ async function loreqa_manualRetry(kind, expected) {
                 return count;
             }
             throw new Error('이 호출은 원래 화면의 다시 만들기 / 이어서 읽기를 사용하세요.');
-        }, true);
+        };
+        // 분기 추출은 background busy가 풀릴 때까지 기다리므로 이 큐를 점유하지 않는다.
+        return await (kind === 'ledger' ? retry() : loreqa_bgQueue(retry, true));
     } finally { loreqa_manualBusy = false; loreqa_renderDebug(); }
 }
 function loreqa_renderDebug() {
@@ -6136,15 +6148,17 @@ function loreqa_renderDebug() {
         detail.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto'; sec.appendChild(detail);
         if (c.materials?.length) sec.appendChild(loreqa_el('pre', 'loreqa-pre', loreqa_debugRedact(c.materials.join('\n'))));
         if (c.end && !c.ok && c.retryKind && c.context) {
-            const status = loreqa_el('div', 'loreqa-muted'); status.setAttribute('aria-live', 'polite');
+            const status = loreqa_el('div', 'loreqa-muted', c.retryStatus || '');
+            status.setAttribute('aria-live', 'polite');
             const retry = loreqa_btn('이 단계 다시 시도', async () => {
-                if (!confirm('같은 채팅의 이 단계를 새로 호출합니다. 이전 시간 초과 요청이 서버에서 처리됐을 수 있으며 호출 비용이 다시 발생할 수 있습니다. 계속할까요?')) return;
-                retry.disabled = true; status.textContent = '재시도 중…';
-                try { await loreqa_manualRetry(c.retryKind, c.context); status.textContent = '재시도를 마쳤습니다. 새 호출 기록과 결과를 확인하세요.'; }
-                catch (e) { status.textContent = loreqa_debugRedact(e?.message || e); }
-                finally { retry.disabled = false; }
+                if (c.retrying || loreqa_manualBusy || !confirm('같은 채팅의 이 단계를 새로 호출합니다. 이전 시간 초과 요청이 서버에서 처리됐을 수 있으며 호출 비용이 다시 발생할 수 있습니다. 계속할까요?')) return;
+                c.retrying = true; c.retryStatus = '재시도 중…';
+                loreqa_renderDebug();
+                try { await loreqa_manualRetry(c.retryKind, c.context); c.retryStatus = '재시도를 마쳤습니다. 새 호출 기록과 결과를 확인하세요.'; }
+                catch (e) { c.retryStatus = loreqa_debugRedact(e?.message || e); }
+                finally { c.retrying = false; loreqa_renderDebug(); }
             });
-            retry.disabled = loreqa_manualBusy; sec.append(retry, status);
+            retry.disabled = !!c.retrying || loreqa_manualBusy; sec.append(retry, status);
         }
         if (c.retrySave) {
             const status = loreqa_el('div', 'loreqa-muted', c.retryStatus || '');
@@ -6967,7 +6981,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
         if (requestOptions.current && !(await requestOptions.current())) return null;
         try {
             const attemptLabel = attempt > 1 ? ` (시도 ${attempt}/${totalAttempts})` : '';
-            console.log(`[LoreQA] API 요청: ${apiType} → ${apiEndpoint}${attemptLabel}`);
+            console.log(`[LoreQA] API 요청: ${apiType}${attemptLabel}`);
             console.log(`[LoreQA] 모델: ${apiModel}, 토큰: ${maxTokens}, 메시지 수: ${messages.length}`);
             _panel(`⏳ API 요청 중...${attemptLabel}\n${apiType} → ${apiEndpoint}\n모델: ${apiModel}`);
 
@@ -6979,10 +6993,9 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
 
             const rawText = await response.text();
             console.log(`[LoreQA] 응답 status: ${response.status}, 길이: ${rawText.length}`);
-            console.log(`[LoreQA] 응답 앞 500자:\n${rawText.substring(0, 500)}`);
 
             if (response.status < 200 || response.status >= 300) {
-                console.error(`[LoreQA] API 오류 (${response.status}): ${rawText}`);
+                console.error(`[LoreQA] API 오류 (${response.status})`);
                 if (attempt < maxRetries) {
                     console.log(`[LoreQA] 코파일럿 재시도 ${attempt}/${maxRetries}...`);
                     _panel(`⚠ API 오류 (${response.status}) — 재시도 ${attempt}/${maxRetries}\n\n${rawText.substring(0, 500)}`);
@@ -7011,7 +7024,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
                     console.log('[LoreQA] SSE 스트리밍 응답 감지 → 파싱 성공');
                     data = sseData;
                 } else {
-                    console.error('[LoreQA] JSON 파싱 실패:', rawText.substring(0, 500));
+                    console.error('[LoreQA] JSON 파싱 실패');
                     if (attempt < maxRetries) {
                         console.log(`[LoreQA] 코파일럿 재시도 ${attempt}/${maxRetries} (JSON 파싱 실패)...`);
                         _panel(`⚠ JSON 파싱 실패 — 재시도 ${attempt}/${maxRetries}`);
@@ -7029,7 +7042,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
                 const errMsg = typeof data.error === 'string'
                     ? data.error
                     : (data.error.message || JSON.stringify(data.error));
-                console.error(`[LoreQA] 응답 본문에 error 필드 (HTTP ${response.status}): ${errMsg.substring(0, 500)}`);
+                console.error(`[LoreQA] 응답 본문에 error 필드 (HTTP ${response.status})`);
                 if (attempt < maxRetries) {
                     _panel(`⚠ API error 응답 — 재시도 ${attempt}/${maxRetries}\n\n${errMsg.substring(0, 500)}`);
                     continue;
@@ -7154,7 +7167,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
                     }, _dl);
                     const mcpRawText = await mcpResponse.text();
                     if (mcpResponse.status < 200 || mcpResponse.status >= 300) {
-                        console.error(`[LoreQA] MCP 재요청 실패 (${mcpResponse.status}): ${mcpRawText.substring(0, 500)}`);
+                        console.error(`[LoreQA] MCP 재요청 실패 (${mcpResponse.status})`);
                         break; // tool call 루프 중단, 기존 데이터 사용
                     }
                     try {
@@ -7266,7 +7279,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
                                 errMsg = String(errMsg).substring(0, 500);
                             }
                         } catch {}
-                        console.warn(`[LoreQA] 도구 제거 재요청 HTTP ${recoveryRes.status}: ${errMsg}`);
+                        console.warn(`[LoreQA] 도구 제거 재요청 HTTP ${recoveryRes.status}`);
                         _panel(`⚠ 도구 제거 재요청 실패 (HTTP ${recoveryRes.status})\n\n${errMsg.substring(0, 500)}`);
                         loreqa_state.lastError = `[${apiType}] recovery HTTP ${recoveryRes.status} — ${apiEndpoint}\n모델: ${apiModel}\n사유: ${errMsg.substring(0, 500)}`;
                         return null;
@@ -7274,7 +7287,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
 
                     let rData;
                     try { rData = JSON.parse(recoveryRaw); } catch (pe) {
-                        console.warn(`[LoreQA] 도구 제거 재요청 JSON 파싱 실패: ${recoveryRaw.substring(0, 300)}`);
+                        console.warn('[LoreQA] 도구 제거 재요청 JSON 파싱 실패');
                         loreqa_state.lastError = `[${apiType}] recovery JSON 파싱 실패\n응답: ${recoveryRaw.substring(0, 500)}`;
                         return null;
                     }
@@ -7284,7 +7297,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
                         const errMsg = typeof rData.error === 'string'
                             ? rData.error
                             : (rData.error.message || JSON.stringify(rData.error));
-                        console.warn(`[LoreQA] 도구 제거 재요청 응답에 error 필드: ${errMsg.substring(0, 300)}`);
+                        console.warn('[LoreQA] 도구 제거 재요청 응답에 error 필드');
                         _panel(`⚠ 도구 제거 재요청 실패 (응답 error)\n\n${errMsg.substring(0, 500)}`);
                         loreqa_state.lastError = `[${apiType}] recovery error — ${apiEndpoint}\n모델: ${apiModel}\n사유: ${errMsg.substring(0, 500)}`;
                         return null;
@@ -7304,7 +7317,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
                     }
                     console.warn('[LoreQA] 도구 제거 재요청도 빈 응답');
                 } catch (e) {
-                    console.error(`[LoreQA] 도구 제거 재요청 실패: ${e.message}`);
+                    console.error('[LoreQA] 도구 제거 재요청 실패');
                     loreqa_state.lastError = `[${apiType}] recovery 예외: ${e.message}`;
                     return null;
                 }
@@ -7320,7 +7333,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
             // content가 비어있으면 재시도 (코파일럿) 또는 null 반환
             //   응답 본문에서 종료 사유(finish_reason / stop_reason / promptFeedback) 를 추출해 사용자에게 전달
             const failureReason = loreqa_extractFailureReason(data, apiType);
-            console.warn(`[LoreQA] 응답 content 비어있음. ${failureReason || ''}`);
+            console.warn('[LoreQA] 응답 content 비어있음');
             if (attempt < maxRetries) {
                 console.log(`[LoreQA] 코파일럿 재시도 ${attempt}/${maxRetries} (빈 응답)...`);
                 _panel(`⚠ 빈 응답 — 재시도 ${attempt}/${maxRetries}${failureReason ? `\n사유: ${failureReason}` : ''}`);
@@ -7337,7 +7350,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
                 return null;
             }
             const debugInfo = `\nAPI 타입: ${apiType}\n엔드포인트: ${apiEndpoint}\n모델: ${apiModel}\nBody 크기: ${JSON.stringify(body).length}자`;
-            console.error(`[LoreQA] API 호출 실패:`, error.message, debugInfo);
+            console.error(`[LoreQA] API 호출 실패 (${apiType})`);
             if (attempt < maxRetries) {
                 console.log(`[LoreQA] 코파일럿 재시도 ${attempt}/${maxRetries} (예외)...`);
                 _panel(`⚠ API 호출 실패 — 재시도 ${attempt}/${maxRetries}\n\n${error.message}`);
@@ -9054,6 +9067,7 @@ async function loreqa_afterTurnBackground(content) {
     const user = scoutHash(scoutText(list[userIndex]));
     const reply = scoutHash(scoutText({ data: content }).trim().slice(-12000));
     const expectedScope = await loreqa_bgScopedContext({ scope });
+    if (!(await loreqa_isActiveNow(undefined, { char, scopeEnabled: expectedScope.enabled }))) return;
     setTimeout(async () => {
         const snap = await scoutSnapshot(false).catch(() => null);
         if (!snap || snap.scope !== scope || snap.source !== expectedScope.source || snap.group !== expectedScope.group
@@ -9064,7 +9078,7 @@ async function loreqa_afterTurnBackground(content) {
             return;
         }
         if (loreqa_windowVisible) void loreqa_syncPower?.();
-        if (!(await loreqa_isActiveNow())) return;
+        if (!(await loreqa_isActiveNow(undefined, snap))) return;
         const expected = loreqa_debugScope(snap);
         const same = () => loreqa_bgCurrent(expected);
         let ledgerWait = '';
@@ -9081,7 +9095,7 @@ async function loreqa_afterTurnBackground(content) {
         if (ledgerWait) loreqa_stageSet({ ledger: ledgerWait });
         else if (loreqa_branchOn('compLedger')) {
             loreqa_stageSet({ ledger: '⏳' });
-            loreqa_ledgerCatchupRun(scoutLedgerScope(snap))
+            Promise.resolve().then(() => loreqa_ledgerCatchupRun(scoutLedgerScope(snap)))
                 .then(r => { loreqa_stageSet({ ledger: r === 'stop' ? '끔' : r === 'pending' ? '다음 턴에 이어서' : '✓' }); })
                 .catch(e => { console.warn('[LoreQA] 분기 추출 실패:', e?.message || e); loreqa_stageSet({ ledger: '✗' }); })
                 .finally(() => { loreqa_renderStatus(); loreqa_renderBoard(); });
@@ -9150,10 +9164,12 @@ function loreqa_chatScopeOf(ch) {
     const chats = ch?.chats || ch?.data?.chats || [], chat = chats[ch?.chatPage ?? ch?.data?.chatPage ?? 0], cid = ch?.chaId || ch?.id;
     return cid && chat?.id ? String(cid) + '/' + String(chat.id) : '';
 }
-async function loreqa_isActiveNow(cfg = loreqa_cfg) {
+async function loreqa_isActiveNow(cfg = loreqa_cfgBase || loreqa_cfg, snap = null) {
     if (cfg.active !== 1 && cfg.active !== 3 && cfg.active !== 4) return false;
-    let ch = null;
-    try { ch = await risuai.getCharacter(); } catch (e) { return false; }
+    let ch = snap?.char;
+    if (!snap) {
+        try { ch = await risuai.getCharacter(); } catch { return false; }
+    }
     if (cfg.active === 3) {
         const bound = (cfg.onlyCharName || '').trim();
         if (!bound || ((ch && (ch.name || ch.data?.name)) || '').trim() !== bound) return false;
@@ -9165,8 +9181,8 @@ async function loreqa_isActiveNow(cfg = loreqa_cfg) {
     if (Number(cfg.bgFirst) === 1) {
         const scope = loreqa_bgScopeOf(ch);
         if (!scope) return false;
-        const settings = await loreqa_bgChatScopeLoad(scope);
-        if (settings.enabled === 'off') return false;
+        const enabled = snap ? snap.scopeEnabled : (await loreqa_bgChatScopeLoad(scope)).enabled;
+        if (enabled === 'off') return false;
     }
     return true;
 }
@@ -9981,7 +9997,17 @@ async function scoutLedgerLoad(scope){
     if(v?.schema!==1||v.scope!==scope||!Array.isArray(v.hashes)||!Array.isArray(v.events)||!Array.isArray(v.excluded))throw Error('중대 분기 기록 형식 오류: 기존 기록을 덮어쓰지 않았습니다.');
     return v;
 }
-async function scoutLedgerSave(ledger){ledger.revision++;await risuai.pluginStorage.setItem(scoutLedgerKey(ledger.scope),JSON.stringify(ledger));scoutCache=null;}
+async function scoutLedgerSave(ledger) {
+    const revision = (Number(ledger.revision) || 0) + 1;
+    try {
+        const saved = await risuai.pluginStorage.setItem(scoutLedgerKey(ledger.scope), JSON.stringify({ ...ledger, revision }));
+        if (saved === false) throw new Error('저장 거부');
+    } catch {
+        throw Object.assign(new Error('분기 장부 저장 실패 · 마지막 저장 위치에서 이어서 읽을 수 있습니다.'), { code: 'LOREQA_LEDGER_STORE' });
+    }
+    ledger.revision = revision;
+    scoutCache = null;
+}
 function scoutLedgerReconcile(ledger,messages){
     let common=0;while(common<ledger.hashes.length&&common<messages.length&&scoutHashMatch(ledger.hashes[common],messages[common]))common++;
     const keep=(list,pred)=>{
@@ -10155,7 +10181,8 @@ async function scoutLedgerTidyWork(ledger,scope,reason='auto',recentMessages=[],
     for(const c of Array.isArray(v?.core)?v.core:[]){const r=c?.id;if(!evOf.has(r)||used.has(r)||scoutLocked(evOf.get(r)))continue;coreSet.set(evOf.get(r).id,c.core===true||c.core==='true');}
     if(!merges.length&&!drops.length&&!coreSet.size){entry.status='정리할 것 없음';if(!fix)ledger.sinceTidy=0;loreqa_stat('tidy.run');loreqa_stat('tidy.nothing');loreqa_stat('tidy.recordsBefore',live.length);return {merged:0,dropped:0,cored:0};}
     // 되돌리기용 직전 장부
-    await risuai.pluginStorage.setItem(scoutLedgerBackupKey(scope),JSON.stringify({time:new Date().toISOString(),ledger}));
+    const backedUp = await risuai.pluginStorage.setItem(scoutLedgerBackupKey(scope), JSON.stringify({ time: new Date().toISOString(), ledger }));
+    if (backedUp === false) throw new Error('분기 장부 백업 저장 실패');
     const dropIds=new Set(drops.map(d=>d.id)),mergeOf=new Map();
     for(const m of merges){const last=m.from[m.from.length-1];m.from.forEach(id=>mergeOf.set(id,id===last?m.event:null));}
     const next=[];
@@ -10334,11 +10361,18 @@ async function scoutLedgerSyncWork(snap,maxBatches=2){return scoutLedgerSerial(a
         if(every>0&&(ledger.sinceTidy||0)>=every){
             scoutLedgerStatus.set(scope,`분기 장부 정리 중 (새 기록 ${ledger.sinceTidy}건)`);
             try{const r=await scoutLedgerTidyWork(ledger,scope,'auto',messages.slice(0,end));if(!r.skipped)await scoutLedgerSave(ledger);}
-            catch(e){scoutLedgerLogAdd(scope,{time:new Date().toISOString(),phase:'tidy',status:'정리 실패 (읽기는 계속)',error:String(e.message||e)});ledger.sinceTidy=0;ledger.lastTidy={time:new Date().toISOString(),error:String(e.message||e).slice(0,200)};await scoutLedgerSave(ledger);}
+            catch(e){
+                if(e.code==='LOREQA_LEDGER_STORE') throw e;
+                scoutLedgerLogAdd(scope,{time:new Date().toISOString(),phase:'tidy',status:'정리 실패 (읽기는 계속)',error:String(e.message||e)});
+                ledger.sinceTidy=0;ledger.lastTidy={time:new Date().toISOString(),error:String(e.message||e).slice(0,200)};await scoutLedgerSave(ledger);
+            }
         }
       }
       scoutLedgerStatus.set(scope,ledger.hashes.length<messages.length?`과거 분석 ${ledger.hashes.length}/${messages.length}. 이어서 읽기로 나머지를 확인할 수 있습니다.`:`중대 분기 ${scoutLedgerProjection(ledger).length}건 · ${messages.length}개 메시지 확인`);
-    }catch(error){scoutLedgerStatus.set(scope,`중대 분기 확인 중단 (${ledger.hashes.length}/${messages.length} 메시지 완료): `+String(error.message||error)+' · 이어서 읽기로 미완료 묶음부터 재시도할 수 있습니다.');}
+    }catch(error){
+        if(error.code==='LOREQA_LEDGER_STORE') throw error;
+        scoutLedgerStatus.set(scope,`중대 분기 확인 중단 (${ledger.hashes.length}/${messages.length} 메시지 완료): `+String(error.message||error)+' · 이어서 읽기로 미완료 묶음부터 재시도할 수 있습니다.');
+    }
     return ledger;
 });}
 async function scoutLedgerReadCurrent(snap){return scoutLedgerReadAvailable(snap);}
@@ -11159,17 +11193,19 @@ let loreqa_bgScopesSave = Promise.resolve();
 async function loreqa_bgAllChatScopes() {
     try {
         const raw = await loreqa_storeGet(LOREQA_BG_CHAT_SCOPES_KEY);
+        if (raw == null || raw === '') return {};
         const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-        return parsed?.v === 1 && parsed.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)
-            ? parsed.entries : {};
-    } catch (e) {
-        console.warn('[LoreQA BG] 채팅별 설정을 읽을 수 없음:', e?.message || e);
-        return {};
+        if (parsed?.v !== 1 || !parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) throw new Error('알 수 없는 형식');
+        return parsed.entries;
+    } catch {
+        throw new Error('채팅별 설정을 읽지 못했습니다. 기존 설정을 보존합니다.');
     }
 }
 async function loreqa_bgChatScopeLoad(scope) {
     if (!scope) return { enabled: 'inherit', source: '', group: '' };
-    const all = await loreqa_bgAllChatScopes();
+    let all;
+    try { all = await loreqa_bgAllChatScopes(); }
+    catch { return { enabled: 'off', source: '', group: '', unavailable: true }; }
     const saved = all[scope] && typeof all[scope] === 'object' ? all[scope] : {};
     return {
         enabled: ['inherit', 'on', 'off'].includes(saved.enabled) ? saved.enabled : 'inherit',
@@ -11209,22 +11245,25 @@ async function loreqa_bgScopedContext(snap) {
 // 사용자가 승인한 자료와 모델이 제안한 후보는 완전히 다른 저장소이다.
 // 이전 2.11.x loreqa_saved_lores와 3.9.9의 extraSettingsContent를 자동 가져오거나 변경하지 않는다.
 const loreqa_bgCollectionSerial = new Map();
-async function loreqa_bgReadCollection(kind) {
+async function loreqa_bgReadCollection(kind, forWrite = false) {
     if (!['curated', 'candidates'].includes(kind)) throw new Error('지원하지 않는 자료 종류');
     const key = kind === 'curated' ? LOREQA_BG_CURATED_KEY : LOREQA_BG_CANDIDATES_KEY;
     try {
         const raw = await loreqa_storeGet(key);
+        if (raw == null || raw === '') return [];
         const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-        return parsed?.v === 1 && Array.isArray(parsed.items) ? parsed.items : [];
-    } catch (e) {
-        console.warn('[LoreQA BG] 승인/후보 자료 읽기 실패:', e?.message || e);
+        if (parsed?.v !== 1 || !Array.isArray(parsed.items)) throw new Error('알 수 없는 형식');
+        return parsed.items;
+    } catch {
+        if (forWrite) throw new Error('승인/후보 자료 읽기 실패 · 기존 자료를 보존합니다.');
+        console.warn('[LoreQA BG] 승인/후보 자료 읽기 실패');
         return [];
     }
 }
 function loreqa_bgMutateCollection(kind, update) {
     const prev = loreqa_bgCollectionSerial.get(kind) || Promise.resolve();
     const task = prev.then(async () => {
-        const list = await loreqa_bgReadCollection(kind);
+        const list = await loreqa_bgReadCollection(kind, true);
         const next = await update(list.slice());
         if (!Array.isArray(next)) throw new Error('저장할 자료가 배열이 아닙니다.');
         const key = kind === 'curated' ? LOREQA_BG_CURATED_KEY : LOREQA_BG_CANDIDATES_KEY;
@@ -11807,7 +11846,7 @@ function loreqa_bgExaEntity(names, scene) {
 }
 async function loreqa_bgCurrent(expected) {
     const now = await scoutSnapshot(false).catch(() => null);
-    return now?.scopeEnabled !== 'off' && loreqa_debugScopeMatches(expected, now) ? now : null;
+    return loreqa_debugScopeMatches(expected, now) && await loreqa_isActiveNow(undefined, now) ? now : null;
 }
 function loreqa_bgDiscard(runId) {
     loreqa_stat('bg.staleDiscard');
@@ -11827,7 +11866,10 @@ async function loreqa_bgAnalyzeAfterRun(snap, force) {
     const runId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
     const skip = (step, summary) => loreqa_debugAdd({ step, model: '실행 조건', start: Date.now(), end: Date.now(), ok: true, skipped: true, summary, runId });
     const debugContext = loreqa_debugScope(snap);
-    const current = () => loreqa_bgCurrent(debugContext);
+    const current = async () => {
+        const fresh = await loreqa_bgCurrent(debugContext);
+        return Number(cfg.modeChar) === 1 && Number(cfg.bgAnalysis) === 1 ? fresh : null;
+    };
     const scoped = await loreqa_bgScopedContext(snap);
     if (scoped.enabled === 'off') return;
     const source = scoped.source;
@@ -11839,7 +11881,8 @@ async function loreqa_bgAnalyzeAfterRun(snap, force) {
     const previous = await loreqa_bgMemoLoad(scope, source);
     if (!force && previous?.replySig === last.signature) { loreqa_stat('bg.sameReply'); skip('BG 분석', '같은 응답에 대한 저장 결과가 있어 생략했습니다.'); return; }
     const minTurns = Math.max(1, Math.min(10, Number(cfg.bgMinTurns) || 2));
-    if (!force && previous && previous.replies !== replies && replies - (previous.replies || 0) < minTurns) {
+    const addedReplies = replies - (previous?.replies || 0);
+    if (!force && previous && addedReplies > 0 && addedReplies < minTurns) {
         loreqa_stat('bg.cooldown'); skip('BG 분석', '분석 간격 대기: ' + minTurns + '턴마다 실행합니다.'); return;
     }
     const baseLore = loreqa_bgRawLoreExcerpt(snap.char);
