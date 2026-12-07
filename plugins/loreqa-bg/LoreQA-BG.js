@@ -1,11 +1,11 @@
 //@name LoreQA-BG-Experimental
-//@display-name 캐논 가이드 v0.3.3
-//@version 0.3.3
+//@display-name 캐논 가이드 v0.3.5
+//@version 0.3.5
 //@api 3.0
 //@update-url https://raw.githubusercontent.com/Nujabes-arch/risu-plugin-releases/main/plugins/loreqa-bg/LoreQA-BG.js
 
 // 설치된 버전 확인용 (콘솔 · 설정창). 맨 위 //@version 과 항상 같게 올린다
-const LOREQA_VER = '0.3.3';
+const LOREQA_VER = '0.3.5';
 
 if (typeof risuai === "undefined") {
     throw new Error("[LoreQA] RisuAI Plugin API 3.0 required");
@@ -68,6 +68,7 @@ const LOREQA_DEFAULTS = {
     bgAnalysis: 1,     // 메인 답변 뒤 장면 행동 보정 후보를 준비한다
     bgVerify: 1,       // 켜면 BG 분석마다 2차 검증
     bgExa: 0,          // 구 설정 보존용. BG 1차 검색은 이 값과 관계없이 실행
+    bgExaNamesBySource: {}, // 사용자가 검색 공유를 지정한 작품별 공개 인물명
     bgVerifyExa: 0,    // 2차 추가 검색. 꺼도 1차 검색 자료는 검증에 전달
     bgMaxHintChars: 520,
     bgMaxSceneChars: 2800,
@@ -1400,13 +1401,25 @@ function loreqa_getVerifyProfile(cfg = loreqa_cfg) {
     return { type, profile };
 }
 
+let loreqa_configWrites = Promise.resolve();
+let loreqa_configSaveFailed = false;
 async function loreqa_saveConfig() {
-    try {
-        await loreqa_storeSet('config', JSON.stringify(loreqa_cfgBase || loreqa_cfg));
-    } catch (e) {
-        console.warn('[LoreQA] 설정 저장 실패:', e);
-    }
-    try { loreqa_updatePresetBadge(); } catch (e) {}
+    const write = loreqa_configWrites.then(async () => {
+        try {
+            const saved = await loreqa_storeSet('config', JSON.stringify(loreqa_cfgBase || loreqa_cfg));
+            if (saved === false) throw new Error('저장 거부');
+            loreqa_configSaveFailed = false;
+        } catch {
+            loreqa_configSaveFailed = true;
+            console.warn('[LoreQA] 설정 저장 실패');
+        }
+        const notice = document.getElementById('loreqa-config-save-failed');
+        if (notice) notice.hidden = !loreqa_configSaveFailed;
+        try { loreqa_updatePresetBadge(); } catch (e) {}
+        return !loreqa_configSaveFailed;
+    });
+    loreqa_configWrites = write.catch(() => {});
+    return write;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3348,8 +3361,19 @@ async function loreqa_openSettingsWindow() {
     const statusBar = document.createElement('div');
     statusBar.className = 'loreqa-status-bar';
     statusBar.id = 'loreqa-status-bar';
-    container.appendChild(statusBar);
-    container.appendChild(grip);
+    const saveNotice = loreqa_el('div');
+    saveNotice.id = 'loreqa-config-save-failed';
+    saveNotice.hidden = !loreqa_configSaveFailed;
+    saveNotice.style.cssText = 'padding:4px 12px;color:#f9e2af';
+    const saveMessage = loreqa_el('span', '', '설정 저장 실패 · 변경값은 이번 세션에 있습니다. ');
+    saveMessage.setAttribute('role', 'status');
+    const retryConfig = loreqa_btn('설정 저장 다시 시도', async () => {
+        retryConfig.disabled = true;
+        try { await loreqa_saveConfig(); }
+        finally { retryConfig.disabled = false; }
+    });
+    saveNotice.append(saveMessage, retryConfig);
+    container.append(saveNotice, statusBar, grip);
 
     document.body.appendChild(container);
     loreqa_updateStatusBar();
@@ -3701,8 +3725,11 @@ function loreqa_buildTabs(p) {
         }
     }
     const debug = loreqa_section('호출 기록 · 자료 사용 내역');
-    debug.append(loreqa_el('div', 'loreqa-muted', '이번 플러그인 세션의 최근 60건. 키·요청 전문은 기록하지 않습니다. 결과 요약에는 채팅에서 파생된 내용이 있을 수 있습니다. 저장·외부 전송하지 않습니다.'),
-        loreqa_btn('새로고침', loreqa_renderDebug), loreqa_btn('기록 비우기', () => { loreqa_debugCalls.length = 0; loreqa_renderDebug(); }));
+    const storageStatus = loreqa_el('div', 'loreqa-muted');
+    storageStatus.id = 'loreqa-debug-storage';
+    storageStatus.setAttribute('aria-live', 'polite');
+    debug.append(loreqa_el('div', 'loreqa-muted', '최근 60건의 완료 상태와 사용량을 저장합니다. 검색어·본문·결과 요약은 이번 세션에서만 보여줍니다.'),
+        loreqa_btn('기록 비우기', () => loreqa_debugSave(true)), storageStatus);
     const debugList = loreqa_el('div'); debugList.id = 'loreqa-debug-list'; debug.appendChild(debugList); panes.debug.pane.appendChild(debug);
     // 현황판
     const bStage = loreqa_section('진행 상태');
@@ -5795,6 +5822,17 @@ const loreqa_float = { calls: [], seq: 0, el: null, denied: 0, timer: null, chai
 const loreqa_esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const LOREQA_REASON_LABEL = { minimal: '최소', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
 const loreqa_debugCalls = [];
+const LOREQA_DEBUG_LIMIT = 60;
+const LOREQA_BG_DEBUG_MESSAGES = {
+    stale: '채팅·작품·그룹·응답이 변경되어 남은 작업을 취소했습니다.',
+    store: 'BG 결과를 플러그인 저장소에 쓰지 못했습니다.',
+    resaved: 'BG 결과를 저장했습니다. 모델·검색은 추가로 호출하지 않았습니다.',
+};
+const loreqa_debugRowIds = new WeakMap();
+let loreqa_debugRowSeq = 0;
+let loreqa_debugLoading = null;
+let loreqa_debugWrites = Promise.resolve();
+let loreqa_debugStorageStatus = '';
 let loreqa_manualBusy = false;
 function loreqa_debugRedact(text) {
     let out = String(text || '');
@@ -5805,9 +5843,74 @@ function loreqa_debugRedact(text) {
 }
 function loreqa_debugAdd(c) {
     loreqa_debugCalls.push(c);
-    loreqa_debugCalls.splice(0, Math.max(0, loreqa_debugCalls.length - 60));
+    loreqa_debugCalls.splice(0, Math.max(0, loreqa_debugCalls.length - LOREQA_DEBUG_LIMIT));
+    if (c.end) loreqa_debugSave();
     loreqa_renderDebug();
     return c;
+}
+function loreqa_debugMetadata(c) {
+    const number = v => Number.isFinite(v) ? v : null;
+    return {
+        step: loreqa_debugRedact(c.step).slice(0, 80),
+        model: loreqa_debugRedact(c.model).slice(0, 160),
+        lv: Object.hasOwn(LOREQA_REASON_LABEL, c.lv) ? c.lv : '',
+        start: number(c.start),
+        end: number(c.end),
+        ok: c.ok === true,
+        skipped: c.skipped === true,
+        httpStatus: number(c.httpStatus),
+        chars: number(c.chars),
+        in: number(c.in),
+        out: number(c.out),
+        think: number(c.think),
+        failure: Object.hasOwn(LOREQA_EXA_FAILURES, c.failure) ? c.failure : '',
+        runId: /^[a-z0-9-]{1,40}$/.test(c.runId || '') ? c.runId : '',
+        notice: Object.hasOwn(LOREQA_BG_DEBUG_MESSAGES, c.notice) ? c.notice : '',
+        archived: true,
+    };
+}
+function loreqa_debugLoad() {
+    if (!loreqa_debugLoading) loreqa_debugLoading = (async () => {
+        const raw = await loreqa_storeGet('debug_history_v1');
+        const saved = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (Array.isArray(saved)) {
+            const rows = saved.slice(-LOREQA_DEBUG_LIMIT).filter(c => c && Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > 0);
+            loreqa_debugCalls.unshift(...rows.map(loreqa_debugMetadata));
+            loreqa_debugCalls.splice(0, Math.max(0, loreqa_debugCalls.length - LOREQA_DEBUG_LIMIT));
+        }
+        loreqa_renderDebug();
+    })();
+    return loreqa_debugLoading;
+}
+function loreqa_debugSave(clear = false) {
+    loreqa_debugWrites = loreqa_debugWrites.then(async () => {
+        try {
+            await loreqa_debugLoad();
+        } catch {
+            if (!clear) {
+                loreqa_debugStorageStatus = '저장된 기록을 읽지 못했습니다. 이번 세션 기록은 표시하지만 이전 기록은 덮어쓰지 않습니다.';
+                loreqa_debugLoading = null;
+                loreqa_renderDebug();
+                return;
+            }
+        }
+        try {
+            const beforeClear = clear ? new Set(loreqa_debugCalls) : null;
+            const rows = clear ? [] : loreqa_debugCalls.filter(c => c.end).map(loreqa_debugMetadata);
+            const saved = await loreqa_storeSet('debug_history_v1', JSON.stringify(rows));
+            if (saved === false) throw new Error('저장 거부');
+            if (clear) {
+                const added = loreqa_debugCalls.filter(c => !beforeClear.has(c));
+                loreqa_debugCalls.splice(0, loreqa_debugCalls.length, ...added);
+                loreqa_debugLoading = Promise.resolve();
+            }
+            loreqa_debugStorageStatus = clear ? '기록을 비웠습니다.' : '';
+        } catch {
+            loreqa_debugStorageStatus = clear ? '저장된 기록을 비우지 못했습니다.' : '기록 저장에 실패했습니다. 현재 기록은 이번 세션에만 남을 수 있습니다.';
+        }
+        loreqa_renderDebug();
+    });
+    return loreqa_debugWrites;
 }
 function loreqa_debugScope(snap) {
     return snap ? { scope: snap.scope, source: snap.source, group: snap.group, reply: loreqa_bgLastReply(snap)?.signature,
@@ -5846,15 +5949,32 @@ async function loreqa_manualRetry(kind, expected) {
     } finally { loreqa_manualBusy = false; loreqa_renderDebug(); }
 }
 function loreqa_renderDebug() {
+    const storage = document.getElementById('loreqa-debug-storage');
+    if (storage) storage.textContent = loreqa_debugStorageStatus;
     const list = document.getElementById('loreqa-debug-list');
     if (!list) return;
+    const open = new Set([...list.querySelectorAll('details[open]')].map(d => d.dataset.callId));
     list.replaceChildren();
-    if (!loreqa_debugCalls.length) { list.textContent = '아직 이 세션의 호출 기록이 없습니다.'; return; }
+    if (!loreqa_debugCalls.length) { list.textContent = '아직 호출 기록이 없습니다.'; return; }
+    const runs = new Map();
     for (const c of [...loreqa_debugCalls].reverse()) {
-        const sec = loreqa_foldSection(new Date(c.start).toLocaleTimeString() + ' · ' + c.step + ' · ' + (!c.end ? '진행 중' : c.skipped ? '생략' : c.ok ? '완료' : '실패'));
+        let parent = list;
+        if (c.runId) {
+            if (!runs.has(c.runId)) {
+                const group = loreqa_section('BG 분석 · ' + new Date(c.start).toLocaleString());
+                runs.set(c.runId, group);
+                list.appendChild(group);
+            }
+            parent = runs.get(c.runId);
+        }
+        if (!loreqa_debugRowIds.has(c)) loreqa_debugRowIds.set(c, String(++loreqa_debugRowSeq));
+        const sec = loreqa_foldSection(new Date(c.start).toLocaleString() + ' · ' + c.step + ' · ' + (!c.end ? '진행 중' : c.skipped ? '생략' : c.ok ? '완료' : '실패'));
+        sec.dataset.callId = loreqa_debugRowIds.get(c);
+        sec.open = open.has(sec.dataset.callId);
         sec.appendChild(loreqa_el('div', 'loreqa-muted', [c.model, c.lv ? '추론 ' + c.lv : '모델 기본 추론',
             ((c.end || Date.now()) - c.start) + 'ms', '입력 ' + (c.in ?? '?') + ' / 출력 ' + (c.out ?? '?') + ' / 추론 ' + (c.think ?? '?') + ' 토큰'].join(' · ')));
-        const detail = loreqa_el('pre', 'loreqa-pre', loreqa_debugRedact(c.err || c.summary || '결과 대기 중'));
+        const metadata = [c.httpStatus && 'HTTP ' + c.httpStatus, c.chars != null && '자료 ' + c.chars + '자', LOREQA_EXA_FAILURES[c.failure]].filter(Boolean).join(' · ');
+        const detail = loreqa_el('pre', 'loreqa-pre', loreqa_debugRedact(LOREQA_BG_DEBUG_MESSAGES[c.notice] || (c.archived ? metadata || '재시작 전에 저장한 호출 상태입니다.' : c.err || c.summary || '결과 대기 중')));
         detail.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto'; sec.appendChild(detail);
         if (c.materials?.length) sec.appendChild(loreqa_el('pre', 'loreqa-pre', loreqa_debugRedact(c.materials.join('\n'))));
         if (c.end && !c.ok && c.retryKind && c.context) {
@@ -5868,7 +5988,27 @@ function loreqa_renderDebug() {
             });
             retry.disabled = loreqa_manualBusy; sec.append(retry, status);
         }
-        list.appendChild(sec);
+        if (c.retrySave) {
+            const status = loreqa_el('div', 'loreqa-muted', c.retryStatus || '');
+            status.setAttribute('role', 'status');
+            const retry = loreqa_btn('BG 결과 저장 다시 시도', async () => {
+                c.retrying = true;
+                c.retryStatus = '저장 중…';
+                loreqa_renderDebug();
+                try {
+                    await loreqa_bgQueue(c.retrySave, true);
+                    c.retrySave = null;
+                } catch {
+                    c.retryStatus = '저장 실패 · 채팅 및 저장소 상태를 확인하세요.';
+                } finally {
+                    c.retrying = false;
+                    loreqa_renderDebug();
+                }
+            });
+            retry.disabled = !!c.retrying;
+            sec.append(retry, status);
+        }
+        parent.appendChild(sec);
     }
 }
 
@@ -5878,6 +6018,50 @@ function loreqa_buildExaSection() {
     sec.appendChild(loreqa_createRow('1차 Exa 조회', loreqa_el('span', '', '항상 실행'), 'BG 분석이 실행되는 턴마다 외부 조회 비용이 발생합니다. 이 LiteLLM 키에 Exa 권한이 필요합니다.'));
     sec.appendChild(loreqa_createRow('2차 추가 Exa 조회', loreqa_createToggle('loreqa-bg-bgVerifyExa', Number(loreqa_cfg.bgVerifyExa) === 1, async v => { loreqa_cfg.bgVerifyExa = v ? 1 : 0; await loreqa_saveConfig(); loreqa_updateStatusBar(); }), '기본 꺼짐. 꺼도 1차 자료는 2차 검증에 전달합니다. 켜면 2차 검증 전 추가 조회합니다.'));
     sec.appendChild(loreqa_el('div', 'loreqa-muted', '연결 변경은 왼쪽 API 타입 → Custom (OpenAI 호환)에서 한 번만 합니다. Vertex 모델도 LiteLLM 목록에서 선택하세요. 검색 사용 여부와 실패 결과는 호출 · 자료에서 확인합니다.'));
+    const names = loreqa_el('input', 'loreqa-input');
+    names.type = 'text';
+    names.setAttribute('aria-label', '작품별 공개 인물명');
+    names.maxLength = 800;
+    names.placeholder = '예: 카마, 마토 사쿠라';
+    const namesStatus = loreqa_el('div', 'loreqa-muted');
+    namesStatus.setAttribute('role', 'status');
+    let namesSource = '';
+    const saveNames = loreqa_btn('공개 인물명 저장', async () => {
+        const source = namesSource, value = names.value;
+        const snap = await scoutSnapshot(false).catch(() => null);
+        if (!source || snap?.source !== source || source !== namesSource) {
+            namesStatus.textContent = '작품이 바뀌었습니다. 목록을 다시 불러오세요.';
+            return;
+        }
+        const base = loreqa_cfgBase || loreqa_cfg;
+        base.bgExaNamesBySource = { ...base.bgExaNamesBySource, [source]: loreqa_bgListKeys(value).filter(name => name.length <= 60) };
+        namesStatus.textContent = await loreqa_saveConfig() ? '저장했습니다.' : '공개 인물명 저장 실패';
+    });
+    const loadNames = async () => {
+        const snap = await scoutSnapshot(false).catch(() => null);
+        namesSource = snap?.source || '';
+        names.value = loreqa_bgExaNames(namesSource).join(', ');
+        names.disabled = saveNames.disabled = !namesSource;
+        namesStatus.textContent = namesSource ? '작품: ' + namesSource : '채팅의 작품을 먼저 설정하세요.';
+    };
+    const nameControls = loreqa_el('div');
+    nameControls.append(names, saveNames, loreqa_btn('목록 불러오기', loadNames), namesStatus);
+    sec.appendChild(loreqa_createRow('작품별 공개 인물명', nameControls, '쉼표로 구분. 장면과 일치하는 공개 이름만 Exa 검색에 사용합니다. 미설정이면 작품명으로 조회합니다.'));
+    names.disabled = saveNames.disabled = true;
+    void loadNames();
+    const status = loreqa_el('div', 'loreqa-muted', '설정된 연결로 공개 예제 검색을 1회 실행합니다. Exa 할당량을 사용합니다.');
+    status.setAttribute('aria-live', 'polite');
+    const test = loreqa_btn('Exa 연결 테스트', async () => {
+        test.disabled = true;
+        status.textContent = 'Exa 검색 중…';
+        try {
+            const text = await loreqa_testExa();
+            status.textContent = 'Exa 검색 성공 · 텍스트 ' + text.length + '자 수신';
+        } catch (e) {
+            status.textContent = 'Exa 검색 실패 · ' + loreqa_debugRedact(e?.message || e);
+        } finally { test.disabled = false; }
+    });
+    sec.append(test, status);
     return sec;
 }
 // 생각(추론) 토큰: API가 따로 알려 줄 때만
@@ -5892,6 +6076,7 @@ function loreqa_floatStart(step, apiType, profile, opts) {
     const c = { id: ++loreqa_float.seq, step, model: `${LOREQA_API_NAMES[apiType] || apiType} · ${profile?.apiModel || '?'}`, lv, start: Date.now(), end: 0, ok: null };
     c.retryKind = step.startsWith('BG ') ? 'bg' : opts?.ledgerJson ? 'ledger' : /위치/.test(step) ? 'position' : (opts?.mode || loreqa_activeMode) ? 'command' : '';
     c.context = opts?.debugContext || null;
+    c.runId = opts?.runId;
     c.materials = opts?.debugMaterials || [];
     loreqa_debugAdd(c);
     if (Number(loreqa_cfg.floatOn ?? 1) === 1) { loreqa_float.calls.push(c); loreqa_floatKick(); }
@@ -5906,6 +6091,7 @@ function loreqa_floatEnd(c, result, error) {
     c.out = u ? u.output : null; c.in = u ? u.input : null; c.think = loreqa_thinkTokens(result?.usage);
     if (!c.ok) c.err = loreqa_debugRedact(error?.message || error || loreqa_state?.lastError || '빈 응답').slice(0, 500);
     c.summary = loreqa_debugRedact(text).slice(0, 3000);
+    if (loreqa_debugCalls.includes(c)) loreqa_debugSave();
     loreqa_renderDebug();
     if (Number(loreqa_cfg.floatOn ?? 1) === 1) loreqa_floatKick();
 }
@@ -6620,6 +6806,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
 
     for (let attempt = 1; attempt <= totalAttempts; attempt++) {
         if (_dl?.timedOut) break;
+        if (requestOptions.current && !(await requestOptions.current())) return null;
         try {
             const attemptLabel = attempt > 1 ? ` (시도 ${attempt}/${totalAttempts})` : '';
             console.log(`[LoreQA] API 요청: ${apiType} → ${apiEndpoint}${attemptLabel}`);
@@ -6901,6 +7088,7 @@ async function loreqa_callLLMRaw(messages, enableSearch = false, overrideApiType
                         // Grok/OpenAI Responses
                         recoveryBody.instructions = String(recoveryBody.instructions) + reminder;
                     }
+                    if (requestOptions.current && !(await requestOptions.current())) return null;
                     const recoveryRes = await loreqa_fetch(apiEndpoint, {
                         method: 'POST',
                         headers: headers,
@@ -8661,10 +8849,10 @@ PREVIOUS POINT: previous_point is where this story was placed last time. Stories
 }
 // 밀린 과거 대화는 한 번에 2묶음씩 끝까지 이어 읽는다. 2묶음마다 줄을 비워 줘서 기록 수정·삭제가 그 사이에 끼어들 수 있다.
 let loreqa_ledgerCatchup = null;
-async function loreqa_ledgerCatchupRun() {
+async function loreqa_ledgerCatchupRun(scope0 = null) {
     if (loreqa_ledgerCatchup) return loreqa_ledgerCatchup;
     loreqa_ledgerCatchup = (async () => {
-        let scope0 = null, stalls = 0, lastDone = -1;
+        let stalls = 0, lastDone = -1;
         try {
             for (let round = 0; round < 500; round++) {
                 if (!loreqa_branchOn('compLedger') || !(await loreqa_isActiveNow())) return 'stop';
@@ -8692,54 +8880,64 @@ async function loreqa_ledgerCatchupRun() {
     })();
     return loreqa_ledgerCatchup;
 }
-function loreqa_afterTurnBackground() {
+async function loreqa_afterTurnBackground(content) {
     loreqa_stat('turns');
+    const char = await risuai.getCharacter().catch(() => null);
+    const scope = loreqa_bgScopeOf(char);
+    if (!scope || typeof content !== 'string') return;
+    const chat = (char.chats || char.data?.chats)[char.chatPage ?? char.data?.chatPage ?? 0];
+    const list = chat.message || chat.messages || [];
+    const userIndex = list.findLastIndex(m => m?.role === 'user');
+    const user = scoutHash(scoutText(list[userIndex]));
+    const reply = scoutHash(scoutText({ data: content }).trim().slice(-12000));
+    const expectedScope = await loreqa_bgScopedContext({ scope });
     setTimeout(async () => {
+        const snap = await scoutSnapshot(false).catch(() => null);
+        if (!snap || snap.scope !== scope || snap.source !== expectedScope.source || snap.group !== expectedScope.group
+            || !['char', 'assistant'].includes(snap.list.at(-1)?.role)
+            || snap.list.findLastIndex(m => m?.role === 'user') !== userIndex || scoutHash(scoutText(snap.list[userIndex])) !== user
+            || scoutHash(scoutText(snap.list.at(-1)).trim().slice(-12000)) !== reply) {
+            loreqa_bgDiscard();
+            return;
+        }
         if (!(await loreqa_isActiveNow())) return;
-        let snap;
-        try { snap = await scoutSnapshot(); } catch (e) { return; }
-        // N턴마다: 안 읽은 메시지가 N턴(사용자+응답 = 2N개) 이상 쌓였을 때만 읽는다
+        const expected = loreqa_debugScope(snap);
+        const same = () => loreqa_bgCurrent(expected);
         let ledgerWait = '';
         if (loreqa_branchOn('compLedger')) {
             const every = Math.max(1, Number(loreqa_cfg.ledgerEvery) || 1);
             if (every > 1) {
                 try {
                     const L = await scoutLedgerReadAvailable(snap), pending = scoutCompleted(snap).length - L.hashes.length;
-                    if (pending < every * 2) ledgerWait = `대기 ${Math.floor(pending / 2)}/${every}턴`;
+                    if (pending < every * 2) ledgerWait = '대기 ' + Math.floor(pending / 2) + '/' + every + '턴';
                 } catch (e) {}
             }
         }
+        if (!(await same())) { loreqa_bgDiscard(); return; }
         if (ledgerWait) loreqa_stageSet({ ledger: ledgerWait });
         else if (loreqa_branchOn('compLedger')) {
             loreqa_stageSet({ ledger: '⏳' });
-            // 위치 추적은 분기 읽기를 기다리지 않는다.
-            loreqa_ledgerCatchupRun()
+            loreqa_ledgerCatchupRun(scoutLedgerScope(snap))
                 .then(r => { loreqa_stageSet({ ledger: r === 'stop' ? '끔' : '✓' }); })
                 .catch(e => { console.warn('[LoreQA] 분기 추출 실패:', e?.message || e); loreqa_stageSet({ ledger: '✗' }); })
                 .finally(() => { loreqa_renderStatus(); loreqa_renderBoard(); });
         } else loreqa_stageSet({ ledger: '끔' });
         if (loreqa_fast()) {
-            // 빠른 방식: 위치 판정 → 세계 상태표 순서로 한 번에 하나씩. 다음 답변 요청이 오면 새 요청을 멈췄다가 이어 간다
-            const scope = snap.scope;
-            const same = async () => { try { const s = await scoutSnapshot(); return s.scope === scope ? s : null; } catch (e) { return null; } };
             if (Number(loreqa_cfg.bgFirst) === 1) {
-                // BG 실험 모드는 매 턴 카드·세계 상태표를 중복 생산하지 않는다.
-                // 위치 판정은 답변 뒤, 분석은 필요한 턴에만 실행한다.
-                loreqa_bgQueue(async () => { const s = await same(); if (s) await loreqa_bgAnalyzeAfter(s); });
+                loreqa_bgQueue(async () => { const s = await same(); if (s) await loreqa_bgAnalyzeAfter(s); else loreqa_bgDiscard(); });
                 loreqa_bgQueue(async () => { const s = await same(); if (s && loreqa_flowOn('compPosition')) await loreqa_posModelFallback(s); });
-                loreqa_bgQueue(async () => { loreqa_renderStatus(); loreqa_renderBoard(); });
-                return;
+            } else {
+                loreqa_bgQueue(async () => { const s = await same(); if (s && loreqa_flowOn('compPosition')) await loreqa_posModelFallback(s); });
+                loreqa_bgQueue(async () => { const s = await same(); if (s) await loreqa_bgWorld(s); });
+                loreqa_bgQueue(async () => { const s = await same(); if (s) await loreqa_bgCards(null, s); });
             }
-            loreqa_bgQueue(async () => { const s = await same(); if (s && loreqa_flowOn('compPosition')) await loreqa_posModelFallback(s); });
-            loreqa_bgQueue(async () => { if (await same()) await loreqa_bgWorld(); });
-            loreqa_bgQueue(async () => { if (await same()) await loreqa_bgCards(); });
             loreqa_bgQueue(async () => { loreqa_renderStatus(); loreqa_renderBoard(); });
             return;
         }
         if (loreqa_flowOn('compPosition')) await loreqa_posModelFallback(snap);
         loreqa_renderStatus();
         loreqa_renderBoard();
-    }, 3000); // 응답이 채팅에 저장될 시간만 둔다
+    }, 3000); // 호스트가 응답을 채팅에 반영할 시간
 }
 // 빠른 방식의 답변 뒤 작업 줄: 한 번에 하나씩, 시작 전에 답변 전 단계가 끝나기를 기다린다
 let loreqa_bgChain = Promise.resolve();
@@ -8755,11 +8953,11 @@ function loreqa_bgQueue(task, propagate = false) {
 }
 // 빠른 방식: 세계 상태표를 답변 뒤에 만든다. 표가 없거나 줄 수·원작 흐름 설정이 바뀌었으면 바로,
 //   분기 기록 수만 바뀌었으면 분기 읽기(밀린 것 포함)가 끝났을 때 한 번
-async function loreqa_bgWorld() {
+async function loreqa_bgWorld(snap) {
     const cfg = loreqa_cfg;
     if (!loreqa_flowOn('compPosition') || !(loreqa_flowOn('compGuard') || loreqa_flowOn('compGuide'))) return;
     if (!cfg.source || (cfg.flowStyle || 'beats') === 'list') return;
-    let snap; try { snap = await scoutSnapshot(); } catch (e) { return; }
+    if (!snap) { try { snap = await scoutSnapshot(); } catch (e) { return; } }
     const st = await loreqa_posLoad(snap.scope);
     if (!st.cur) return;
     let divs = [];
@@ -9336,13 +9534,13 @@ function scoutHash(value) {
     for (let i=0;i<value.length;i++) h=Math.imul(h^value.charCodeAt(i),16777619);
     return (h>>>0).toString(16)+':'+value.length;
 }
-async function scoutSnapshot() {
+async function scoutSnapshot(inherit = true) {
     const char=await risuai.getCharacter();
     if(!char) throw new Error('현재 캐릭터를 읽지 못했습니다.');
     const chats=char.chats||char.data?.chats||[], page=char.chatPage??char.data?.chatPage??0, chat=chats[page];
     const list=chat?.message||chat?.messages||[];
     const scope=String(char.chaId||char.id||char.name)+'/'+String(chat?.id||page);
-    await loreqa_inheritOnce(char,chats,chat,scope);
+    if (inherit) await loreqa_inheritOnce(char,chats,chat,scope);
     const history=list.map((m,index)=>({index,role:m.role,text:scoutText(m)})).filter(m=>m.text.trim());
     const effective = await loreqa_bgScopedContext({ scope });
     const fingerprint=scoutHash(JSON.stringify({scope,history,source:effective.source,group:effective.group,profile:loreqa_getProfile(),lore:loreqa_cfg.lore,search:loreqa_cfg.search,verifySearch:loreqa_cfg.verifySearch,verify:loreqa_getVerifyProfile(),facts:loreqa_cfg.scoutFactsByScope?.[scope]||'',lang:scoutLang()}));
@@ -11244,16 +11442,41 @@ async function loreqa_bgFirstRequest(messages) {
 }
 
 // 저장한 URL만 재사용한다. URL 발견과 원작 사실 검증은 구별한다.
+const LOREQA_EXA_FAILURES = {
+    config: 'Custom 프로필에 LiteLLM 주소와 키를 입력하세요.',
+    address: 'LiteLLM 주소를 확인하세요. HTTPS 또는 로컬 HTTP 주소를 사용하고 인증 정보는 키 칸에 입력하세요.',
+    query: '공개 검색어를 만들 수 없어 Exa 요청을 보내지 않았습니다.',
+    http: 'LiteLLM 요청 실패',
+    tool: 'Exa 도구가 오류를 반환했습니다. LiteLLM의 Exa 설정과 도구 권한을 확인하세요.',
+    empty: 'Exa가 표시할 텍스트를 반환하지 않았습니다.',
+    response: 'LiteLLM이 읽을 수 있는 MCP JSON 응답을 반환하지 않았습니다.',
+    timeout: 'Exa 응답 시간 초과',
+    network: 'LiteLLM에 연결하지 못했습니다. 주소·네트워크·플러그인 연결 권한을 확인하세요.',
+};
+let loreqa_exaTesting = false;
+async function loreqa_testExa() {
+    if (loreqa_exaTesting) throw new Error('이미 연결 테스트가 진행 중입니다.');
+    loreqa_exaTesting = true;
+    try { return await loreqa_bgExaLookup('', '', 'NASA Apollo 11 mission', { test: true }); }
+    finally { loreqa_exaTesting = false; }
+}
 async function loreqa_bgExaLookup(source, entity, topic, options = {}) {
-    if (!options.force && Number(loreqa_cfg.bgExa) !== 1) return '';
-    const context = loreqa_debugScope(await scoutSnapshot().catch(() => null));
-    const trace = loreqa_debugAdd({ step: options.step || 'Exa 검색 · BG 분석 자료', model: 'LiteLLM / exa', start: Date.now(), end: 0, ok: null,
-        retryKind: 'bg', context, materials: [] });
+    if (!options.test && !options.force && Number(loreqa_cfg.bgExa) !== 1) return '';
+    const context = options.test ? null : options.context ?? loreqa_debugScope(await scoutSnapshot(false).catch(() => null));
+    const trace = loreqa_debugAdd({ step: options.test ? 'Exa 연결 테스트' : options.step || 'Exa 검색 · BG 분석 자료', model: 'LiteLLM / exa', start: Date.now(), end: 0, ok: null,
+        retryKind: options.test ? '' : 'bg', context, runId: options.runId, materials: [] });
+    const fail = (code, suffix = '') => {
+        trace.failure = code;
+        throw new Error(LOREQA_EXA_FAILURES[code] + suffix);
+    };
     try {
         const profile = loreqa_cfg.apiProfiles?.custom || {};
         const apiKey = String(profile.apiKey || '').trim();
         const base = String(profile.apiEndpoint || '').trim();
-        if (!apiKey || !base) { loreqa_stat('bg.exaUnconfigured'); throw new Error('Exa 연결 정보 부족: 기본 Custom 프로필에 LiteLLM 주소와 키를 설정하세요.'); }
+        if (!apiKey || !base) {
+            if (!options.test) loreqa_stat('bg.exaUnconfigured');
+            fail('config');
+        }
         let endpoint;
         try {
             const u = new URL(base);
@@ -11264,27 +11487,45 @@ async function loreqa_bgExaLookup(source, entity, topic, options = {}) {
                 + '/mcp-rest/tools/call';
             u.search = ''; u.hash = '';
             endpoint = u.toString();
-        } catch (e) { throw new Error('Exa 주소 설정 오류: ' + e.message); }
+        } catch { fail('address'); }
         const q = [source, entity, topic].map(x => String(x || '').replace(/[\r\n<>{}]/g, ' ').trim()).filter(Boolean).join(' ').slice(0, 220);
-        if (!q || /^.{0,8}$/.test(q) || /(?:https?:\/\/|api[_ -]?key|token|bearer)/i.test(q)) throw new Error('공개 작품·인물 검색어를 만들 수 없어 Exa 요청을 보내지 않았습니다.');
+        if (q.length < 9 || /(?:https?:\/\/|api[_ -]?key|token|bearer)/i.test(q) || q.includes(apiKey)) fail('query');
         async function call(name, args) {
             // 전용 Exa 서버 alias와 허용된 검색/조회 두 도구만. agent_run은 절대 호출하지 않는다.
             if (!['web_search_exa', 'web_fetch_exa'].includes(name)) return '';
+            if (options.current && !(await options.current())) throw new Error('BG_STALE');
+            trace.failure = '';
+            trace.httpStatus = null;
+            trace.chars = null;
             trace.materials.push(name + ': ' + loreqa_debugRedact(JSON.stringify(args)));
             const res = await loreqa_fetch(endpoint, {
                 method: 'POST', headers: { 'Content-Type': 'application/json', 'x-litellm-api-key': apiKey },
                 body: JSON.stringify({ server_id: 'exa', name, arguments: args }),
-            }, loreqa_newDeadline(loreqa_tmo('back')));
-            const body = await res.text();
+            }, loreqa_newDeadline(options.test ? 15000 : loreqa_tmo('back') || 15000));
+            trace.httpStatus = res.status;
             trace.materials.push('HTTP ' + res.status + ' · ' + name);
-            if (res.status < 200 || res.status >= 300) throw new Error('Exa MCP HTTP ' + res.status);
-            const parsed = JSON.parse(body);
-            if (parsed.error || parsed.isError) throw new Error('Exa MCP tool returned error');
+            if (res.status < 200 || res.status >= 300) {
+                const hint = [401, 403].includes(res.status) ? ' · 키와 Exa 도구 권한을 확인하세요.'
+                    : res.status === 404 ? ' · MCP 경로와 exa 서버 등록을 확인하세요.'
+                    : res.status === 429 ? ' · 검색 할당량 또는 호출 제한을 확인하세요.' : '';
+                fail('http', ' (HTTP ' + res.status + ')' + hint);
+            }
+            const body = await res.text();
+            let parsed;
+            try { parsed = JSON.parse(body); } catch { fail('response'); }
+            if (!parsed || typeof parsed !== 'object') fail('response');
+            if (parsed.error || parsed.isError || parsed.is_error || parsed.result?.isError || parsed.result?.is_error) fail('tool');
             const content = parsed.content ?? parsed.result?.content ?? parsed.text;
             const text = Array.isArray(content) ? content.filter(x => x?.type === 'text').map(x => String(x.text || '')).join('\n')
                 : typeof content === 'string' ? content : '';
             trace.materials.push('도구 결과 ' + text.length + '자');
-            if (!text.trim()) throw new Error('Exa 도구가 빈 결과를 반환했습니다.');
+            trace.chars = text.length;
+            if (!text.trim()) fail('empty');
+            return text;
+        }
+        if (options.test) {
+            const text = await call('web_search_exa', { query: q, numResults: 1 });
+            loreqa_floatEnd(trace, { text });
             return text;
         }
         let registry = null;
@@ -11299,7 +11540,7 @@ async function loreqa_bgExaLookup(source, entity, topic, options = {}) {
             try {
                 const text = await call('web_fetch_exa', { urls: cached.urls.slice(0, 2), maxCharacters: 6000 });
                 if (text) { loreqa_stat('bg.exaFetch'); loreqa_floatEnd(trace, { text }); return text.slice(0, 8000); }
-            } catch (e) { trace.materials.push('이전 URL 조회 실패 → 새 검색: ' + loreqa_debugRedact(e?.message || e)); }
+            } catch (e) { if (e?.message === 'BG_STALE') throw e; trace.materials.push('이전 URL 조회 실패 → 새 검색: ' + loreqa_debugRedact(e?.message || e)); }
         }
         const text = await call('web_search_exa', { query: q, numResults: 3 });
         loreqa_floatEnd(trace, { text });
@@ -11310,13 +11551,29 @@ async function loreqa_bgExaLookup(source, entity, topic, options = {}) {
         if (urls.length) {
             const clean = [{ query: q, urls, checkedAt: Date.now(), status: 'unverified' },
                 ...entries.filter(x => x.query !== q)].slice(0, 20);
-            await loreqa_storeSet(loreqa_bgSourceKey(source), JSON.stringify({ v: 1, source, entries: clean }));
+            try {
+                const saved = await loreqa_storeSet(loreqa_bgSourceKey(source), JSON.stringify({ v: 1, source, entries: clean }));
+                if (saved === false) throw new Error('저장 거부');
+            } catch {
+                trace.materials.push('URL 재사용 목록을 저장하지 못했습니다. 받은 자료는 이번 분석에 사용합니다.');
+                loreqa_renderDebug();
+            }
         }
         return text.slice(0, 8000);
     } catch (e) {
-        loreqa_floatEnd(trace, null, e);
+        if (e?.message === 'BG_STALE') {
+            Object.assign(trace, { end: Date.now(), ok: true, skipped: true, notice: 'stale' });
+            loreqa_debugSave();
+            loreqa_renderDebug();
+            return '';
+        }
+        const known = !!trace.failure;
+        trace.failure ||= e?.code === 'LOREQA_TIMEOUT' ? 'timeout' : 'network';
+        const error = known ? e : new Error(LOREQA_EXA_FAILURES[trace.failure]);
+        loreqa_floatEnd(trace, null, error);
+        if (options.test) throw error;
         loreqa_stat('bg.exaFail');
-        console.warn('[LoreQA BG] MCP 검색 실패:', e?.message || e);
+        console.warn('[LoreQA BG] MCP 검색 실패:', error.message);
         return '';
     }
 }
@@ -11358,6 +11615,28 @@ function loreqa_bgPrompt(source, snap, last, baseline, previous, searched = '', 
     return [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(payload) }];
 }
 
+function loreqa_bgExaNames(source) {
+    const names = (loreqa_cfgBase || loreqa_cfg).bgExaNamesBySource;
+    return names && Object.hasOwn(names, source) ? loreqa_bgListKeys(names[source]).filter(name => name.length <= 60) : [];
+}
+function loreqa_bgExaEntity(names, scene) {
+    const text = String(scene || '').normalize('NFKC').toLowerCase();
+    return [...names].sort((a, b) => b.length - a.length).find(name => {
+        const value = name.normalize('NFKC').toLowerCase();
+        if (!/^[a-z0-9 .'-]+$/.test(value)) return text.includes(value);
+        return new RegExp('(?:^|[^a-z0-9])' + value.replace(/\./g, '\\.') + '(?![a-z0-9])').test(text);
+    }) || '';
+}
+async function loreqa_bgCurrent(expected) {
+    const now = await scoutSnapshot(false).catch(() => null);
+    return now?.scopeEnabled !== 'off' && loreqa_debugScopeMatches(expected, now) ? now : null;
+}
+function loreqa_bgDiscard(runId) {
+    loreqa_stat('bg.staleDiscard');
+    loreqa_debugAdd({ step: 'BG 분석 중단', model: '실행 조건', start: Date.now(), end: Date.now(),
+        ok: true, skipped: true, notice: 'stale', runId });
+}
+const LOREQA_BG_EXA_TOPIC = 'canon character motivations personality speech behavior';
 let loreqa_bgPending = false;
 async function loreqa_bgAnalyzeAfter(snap, force = false) {
     if (loreqa_bgPending) return;
@@ -11367,7 +11646,10 @@ async function loreqa_bgAnalyzeAfter(snap, force = false) {
 }
 async function loreqa_bgAnalyzeAfterRun(snap, force) {
     const cfg = loreqa_cfgBase || loreqa_cfg;
-    const skip = (step, summary) => loreqa_debugAdd({ step, model: '실행 조건', start: Date.now(), end: Date.now(), ok: true, skipped: true, summary });
+    const runId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+    const skip = (step, summary) => loreqa_debugAdd({ step, model: '실행 조건', start: Date.now(), end: Date.now(), ok: true, skipped: true, summary, runId });
+    const debugContext = loreqa_debugScope(snap);
+    const current = () => loreqa_bgCurrent(debugContext);
     const scoped = await loreqa_bgScopedContext(snap);
     if (scoped.enabled === 'off') return;
     const source = scoped.source;
@@ -11386,28 +11668,33 @@ async function loreqa_bgAnalyzeAfterRun(snap, force) {
     const charCfg = loreqa_modeCfgOf('char');
     const [apiType, profile] = loreqa_withCfg(charCfg, () => [charCfg.apiType || 'gemini', loreqa_getProfile()]);
     const t0 = Date.now();
-    const debugContext = loreqa_debugScope(snap);
     const debugMaterials = ['현재 작품의 최근 대화 ' + snap.list.length + '개 · 직전 응답에서 최대 ' + (cfg.bgMaxSceneChars || 2800) + '자',
         '기존 alwaysActive 로어 참고 ' + baseLore.length + '자 (최종 활성 로어북 판정 아님)',
         '이전 행동 참고 ' + (previous?.hint?.length || 0) + '자'];
     // 1차 모델의 필요 여부 판단 전에 공개 원작 자료를 조회한다.
-    const searched = await loreqa_bgExaLookup(source, previous?.entity || '', 'canon character motivations personality speech behavior',
-        { force: true, step: 'Exa · 1차 자료 조회' });
+    const names = loreqa_bgExaNames(source);
+    const user = snap.history.findLast(m => m.role === 'user');
+    const entity = loreqa_bgExaEntity(names, last.text) || loreqa_bgExaEntity(names, loreqa_bgSceneText(user?.text));
+    if (!(await current())) { loreqa_bgDiscard(runId); return; }
+    const searched = await loreqa_bgExaLookup(source, entity, LOREQA_BG_EXA_TOPIC,
+        { force: true, step: 'Exa · 1차 자료 조회', context: debugContext, runId, current });
+    if (!(await current())) { loreqa_bgDiscard(runId); return; }
     debugMaterials.push('1차 Exa 자료 ' + searched.length + '자' + (searched ? '' : ' · 조회 실패/자료 없음, Exa 기록 확인'));
     let initial;
     try {
         const r = await loreqa_callLLM(loreqa_bgPrompt(source, snap, last, baseLore, previous?.hint || '', searched), false,
-            apiType, profile, false, false, { silent: true, step: 'BG 장면 행동 분석', timeoutMs: loreqa_tmo('back'), debugContext, debugMaterials });
+            apiType, profile, false, false, { silent: true, step: 'BG 장면 행동 분석', timeoutMs: loreqa_tmo('back'), debugContext, debugMaterials, runId, current });
         loreqa_statUsage('bg.first', r?.usage);
         initial = loreqa_bgParse(r?.text);
     } catch (e) {
         loreqa_stat('bg.firstFail');
         console.warn('[LoreQA BG] 장면 분석 실패:', e?.message || e);
     }
+    if (!(await current())) { loreqa_bgDiscard(runId); return; }
     if (!initial) {
         loreqa_stat('bg.parseFail');
         loreqa_debugAdd({ step: 'BG 분석 형식 확인', model: profile.apiModel, start: t0, end: Date.now(), ok: false,
-            err: '모델 응답을 BG JSON으로 읽을 수 없습니다.', retryKind: 'bg', context: debugContext });
+            err: '모델 응답을 BG JSON으로 읽을 수 없습니다.', retryKind: 'bg', context: debugContext, runId });
         initial = { entity: '', hint: '', needsSearch: true, searchTopic: '', needsVerify: true, confidence: 0, candidate: null };
     }
     let final = initial, verified = !initial.needsVerify && !initial.needsSearch;
@@ -11415,8 +11702,10 @@ async function loreqa_bgAnalyzeAfterRun(snap, force) {
     if (Number(cfg.bgVerify) === 1) {
         verified = false;
         if (Number(cfg.bgVerifyExa) === 1) {
-            extraSearched = await loreqa_bgExaLookup(source, initial.entity, initial.searchTopic || 'canon character motivations personality speech behavior',
-                { force: true, step: 'Exa · 2차 추가 자료 조회' });
+            const proposed = names.find(name => loreqa_bgNorm(name) === loreqa_bgNorm(initial.entity)) || entity;
+            extraSearched = await loreqa_bgExaLookup(source, proposed, LOREQA_BG_EXA_TOPIC,
+                { force: true, step: 'Exa · 2차 추가 자료 조회', context: debugContext, runId, current });
+            if (!(await current())) { loreqa_bgDiscard(runId); return; }
         } else skip('Exa · 2차 추가 자료 조회', '2차 추가 Exa 조회가 꺼져 있습니다. 1차 검색 자료는 2차 검증에 전달합니다.');
         try {
             const verifyCfg = loreqa_modeCfgOf('char');
@@ -11430,36 +11719,38 @@ async function loreqa_bgAnalyzeAfterRun(snap, force) {
             prompt[0].content += '\nVerify any externally asserted canon fact using the available evidence. If evidence is insufficient, return an empty hint and confidence 0; never treat a retrieved page as inherently official. Only return a changed hint if it can be grounded and does not contradict established chat facts.';
             if (!searched && !extraSearched) prompt[0].content += '\nExternal reference lookup returned no evidence. Do not assume the initial analysis is verified.';
             const r = await loreqa_callLLM(prompt, false, verify.type, verify.profile, false, false,
-                { silent: true, step: 'BG 2차 검증', timeoutMs: loreqa_tmo('back'), debugContext,
+                { silent: true, step: 'BG 2차 검증', timeoutMs: loreqa_tmo('back'), debugContext, runId, current,
                     debugMaterials: [...debugMaterials, '1차 분석 결과 + 1차 검색 ' + searched.length + '자 / 2차 추가 검색 ' + extraSearched.length + '자'] });
             loreqa_statUsage('bg.verify', r?.usage);
             const parsed = loreqa_bgParse(r?.text);
             if (parsed) { final = parsed; verified = !parsed.needsVerify && !parsed.needsSearch; }
             else loreqa_debugAdd({ step: 'BG 2차 검증 형식 확인', model: verify.profile.apiModel, start: t0, end: Date.now(), ok: false,
-                err: '2차 응답을 BG JSON으로 읽을 수 없어 보정을 주입하지 않습니다.', retryKind: 'bg', context: debugContext });
+                err: '2차 응답을 BG JSON으로 읽을 수 없어 보정을 주입하지 않습니다.', retryKind: 'bg', context: debugContext, runId });
         } catch (e) { loreqa_stat('bg.verifyFail'); verified = false; }
     } else skip('BG 2차 검증', '2차 검증 사용이 꺼져 있습니다.');
     // 확인되지 않은 원작 주장은 다음 턴의 행동 지침으로 승격시키지 않는다.
     const hint = verified && final.confidence >= 0.65 ? final.hint : '';
-    try {
-        const current = await scoutSnapshot();
-        if (current.scope !== scope || current.source !== source || current.group !== scoped.group
-            || loreqa_bgLastReply(current)?.signature !== last.signature) {
-            loreqa_stat('bg.staleDiscard'); return;
+    const sources = [...new Set((searched + '\n' + extraSearched).match(/https:\/\/[^\s<>"')\]]+/g) || [])].slice(0, 6)
+        .map(value => { try { const u = new URL(value); return u.origin + u.pathname; } catch (e) { return ''; } }).filter(Boolean);
+    const memo = { v: 1, scope, source, replySig: last.signature, replies,
+        entity: final.entity, hint, at: Date.now(), checked: !!verified, sources };
+    const save = async (retry = false) => {
+        if (!(await current())) {
+            loreqa_bgDiscard(runId);
+            return;
         }
-        const sources = [...new Set((searched + '\n' + extraSearched).match(/https:\/\/[^\s<>"')\]]+/g) || [])].slice(0, 6)
-            .map(value => { try { const u = new URL(value); return u.origin + u.pathname; } catch (e) { return ''; } }).filter(Boolean);
-        const memo = { v: 1, scope, source, replySig: last.signature, replies,
-            entity: final.entity, hint, at: Date.now(), checked: !!verified, sources };
-        await loreqa_storeSet(loreqa_bgMemoKey(scope, source), JSON.stringify(memo));
+        if (retry && (await loreqa_bgMemoLoad(scope, source))?.at >= memo.at) return;
+        if (retry && !(await current())) { loreqa_bgDiscard(runId); return; }
+        const saved = await loreqa_storeSet(loreqa_bgMemoKey(scope, source), JSON.stringify(memo));
+        if (saved === false) throw new Error('저장 거부');
         loreqa_stat('bg.memosSaved');
         if (hint) loreqa_stat('bg.hintsSaved');
         loreqa_debugAdd({ step: 'BG 보정 판정 · 다음 턴 참고', model: '분석·검증 결과', start: t0, end: Date.now(), ok: true,
-            summary: hint || '주입할 보정 없음 · 빈 보정 또는 근거/확신도 부족',
+            runId, notice: retry ? 'resaved' : '', summary: hint || '주입할 보정 없음 · 빈 보정 또는 근거/확신도 부족',
             materials: ['다음 턴에 채팅·직전 응답이 일치할 때만 사용 · 확정 원작 사실이 아님', ...sources] });
         const candidate = verified ? final.candidate : null;
         if (Number(cfg.bgCandidateCapture) === 1 && candidate?.text?.length >= 18
-            && candidate.confidence >= 0.70) {
+            && candidate.confidence >= 0.70 && await current()) {
             try {
                 await loreqa_bgEnqueueCandidate({
                     ...candidate, source, group: scoped.group, origin: 'model-unverified',
@@ -11472,9 +11763,12 @@ async function loreqa_bgAnalyzeAfterRun(snap, force) {
             }
         }
         loreqa_statTime('bg.analysis', Date.now() - t0);
-    } catch (e) {
+    };
+    try { await save(); }
+    catch {
         loreqa_stat('bg.saveFail');
-        console.warn('[LoreQA BG] 보정 결과 저장 실패:', e?.message || e);
+        loreqa_debugAdd({ step: 'BG 보정 결과 저장', model: '플러그인 저장소', start: t0, end: Date.now(), ok: false,
+            runId, notice: 'store', retrySave: () => save(true) });
     }
 }
 // 세계관 Q&A 한 번: 3.9.9의 모드 실행(loreqa_runModeQA → loreqa_mainRequest)을 그대로 쓴다 (지시문 · 자료 · 2차 검증 · 주입 형식이 3.9.9와 같다).
@@ -11694,12 +11988,12 @@ async function loreqa_fastChar(msgs, turn) {
 }
 // 답변 뒤: 방금 장면의 등장인물을 확인하고, 카드가 없거나(또는 원작 위치가 바뀐) 인물만 카드를 만든다. 웹 검색은 여기서만.
 //   force: 사용자가 '다시 만들기'를 누른 이름들 (등장인물 확인 없이 바로 만든다)
-async function loreqa_bgCards(force = null) {
+async function loreqa_bgCards(force = null, snap) {
     const base = loreqa_cfgBase || loreqa_cfg;
     if (!base.modeChar || base.instrOnly) return;
     const cfg = loreqa_modeCfgOf('char');
     if (!cfg.source || !cfg.lore || cfg.lore === 3) return;
-    let snap; try { snap = await scoutSnapshot(); } catch (e) { return; }
+    if (!snap) { try { snap = await scoutSnapshot(); } catch (e) { return; } }
     const st = await loreqa_posLoad(snap.scope);
     const posKey = st.cur?.key || '_', posLabel = st.cur?.label || '';
     const max = Math.max(1, Number(cfg.charMaxChars) || 3);
@@ -11916,7 +12210,7 @@ risuai.addRisuReplacer('afterRequest', async (content, type) => {
     if ((loreqa_cfg.cacheResetMode || 0) === 0) {
         loreqa_cache = null; loreqa_modeCaches = {}; loreqa_fastCache = null;
     }
-    loreqa_afterTurnBackground();
+    try { await loreqa_afterTurnBackground(content); } catch { loreqa_bgDiscard(); }
     if (!loreqa_state.active) return content;
 
     // 3차 교정은 현재 비활성. 부활 시 loreqa_runThirdPassRewrite 호출 후
@@ -11944,7 +12238,7 @@ function scoutHotkeyInput(cfgKey,otherKey,otherLabel,hint){
         if(e.key==='Tab')return;
         if(['Escape','Backspace','Delete'].includes(e.key)){input.value='';loreqa_cfg[cfgKey]='';await loreqa_saveConfig();hint.textContent='비활성화됨.';return;}
         if(e.key===loreqa_cfg[otherKey]){hint.textContent=`'${e.key}'는 이미 ${otherLabel} 단축키라서 쓸 수 없습니다.`;return;}
-        input.value=e.key;loreqa_cfg[cfgKey]=e.key;await loreqa_saveConfig();hint.textContent='저장됨: '+e.key;
+        input.value=e.key;loreqa_cfg[cfgKey]=e.key;if(await loreqa_saveConfig())hint.textContent='저장됨: '+e.key;else hint.textContent='저장 실패';
     });
     return input;
 }
@@ -11983,7 +12277,7 @@ function loreqa_buildBranchContent(left,right){
     const facts=document.createElement('textarea');facts.id='loreqa-facts';facts.style.minHeight='100px';
     const factsBtns=document.createElement('div');factsBtns.className='loreqa-lore-buttons';
     const factsSave=document.createElement('button');factsSave.textContent='저장';
-    factsSave.onclick=async()=>{const scope=facts.dataset.scope;if(!scope)return;if((await scoutSnapshot().catch(()=>null))?.scope!==scope){factsNote.textContent='채팅이 바뀌었습니다. 창을 다시 열어 주세요.';return;}loreqa_cfg.scoutFactsByScope={...(loreqa_cfg.scoutFactsByScope||{}),[scope]:facts.value};await loreqa_saveConfig();factsSave.textContent='저장됨!';setTimeout(()=>{factsSave.textContent='저장';},1200);};
+    factsSave.onclick=async()=>{const scope=facts.dataset.scope;if(!scope)return;if((await scoutSnapshot().catch(()=>null))?.scope!==scope){factsNote.textContent='채팅이 바뀌었습니다. 창을 다시 열어 주세요.';return;}loreqa_cfg.scoutFactsByScope={...(loreqa_cfg.scoutFactsByScope||{}),[scope]:facts.value};if(!await loreqa_saveConfig()){factsNote.textContent='저장에 실패했습니다.';return;}factsSave.textContent='저장됨!';setTimeout(()=>{factsSave.textContent='저장';},1200);};
     factsBtns.appendChild(factsSave);factsSec.append(factsNote,facts,factsBtns);left.appendChild(factsSec);
 
     // 자주 만지는 것 → 모델·첨부 → 접힌 세부(숫자·상한) 순서
@@ -12155,6 +12449,11 @@ async function loreqa_registerHotkey() {
 (async () => {
     try {
         await loreqa_loadConfig();
+        loreqa_debugLoad().catch(() => {
+            loreqa_debugLoading = null;
+            loreqa_debugStorageStatus = '저장된 호출 기록을 읽지 못했습니다.';
+            loreqa_renderDebug();
+        });
         await loreqa_loadSavedLores();
         await loreqa_loadPresets();
         loreqa_ensureModeCfg();
