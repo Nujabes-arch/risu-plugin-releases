@@ -1,4 +1,4 @@
-# 캐논 가이드 0.3.6
+# 캐논 가이드 0.3.7
 
 RisuAI/PocketRisu용 원작 설정 참고 및 백그라운드 분석 플러그인입니다. 예전 표시 이름은 원작견 BG입니다.
 
@@ -8,7 +8,7 @@ RisuAI/PocketRisu용 원작 설정 참고 및 백그라운드 분석 플러그�
 
 1. [LoreQA-BG.js 다운로드](https://raw.githubusercontent.com/Nujabes-arch/risu-plugin-releases/main/plugins/loreqa-bg/LoreQA-BG.js) 또는 [Releases](https://github.com/Nujabes-arch/risu-plugin-releases/releases)에서 JS를 저장합니다.
 2. RisuAI 플러그인 설정에서 파일을 가져옵니다. 같은 `LoreQA-BG-Experimental` 플러그인이 발견되면 교체/업데이트를 확인합니다.
-3. 표시 이름이 **캐논 가이드 v0.3.6**인지 확인합니다.
+3. 표시 이름이 **캐논 가이드 v0.3.7**인지 확인합니다.
 4. v0.3.1 이상은 RisuAI 플러그인 업데이트 버튼으로 새 버전을 받을 수 있습니다.
 
 기존 개발판에 업데이트 주소가 없다면 첫 교체 설치가 필요합니다. 기존 플러그인을 먼저 삭제하지 마세요.
@@ -36,7 +36,7 @@ RisuAI/PocketRisu용 원작 설정 참고 및 백그라운드 분석 플러그�
 
 ## 복구
 
-문제가 생기면 플러그인을 비활성화하거나 [v0.3.5의 JS](https://github.com/Nujabes-arch/risu-plugin-releases/releases/tag/loreqa-bg-v0.3.5)를 같은 이름으로 교체합니다. 저장 데이터를 지우지 마세요.
+문제가 생기면 플러그인을 비활성화하거나 [v0.3.6의 JS](https://github.com/Nujabes-arch/risu-plugin-releases/releases/tag/loreqa-bg-v0.3.6)를 같은 이름으로 교체합니다. 저장 데이터를 지우지 마세요.
 이미 내보낸 캐릭터 로어는 비활성화로 제거되지 않습니다. 실제 사용자 설치본에서의 복구는 미실행입니다.
 
 기반 프로젝트: [akmoonge/LoreQAcustom](https://github.com/akmoonge/LoreQAcustom). [출처 및 확인 상태](../../THIRD_PARTY_NOTICES.md).
